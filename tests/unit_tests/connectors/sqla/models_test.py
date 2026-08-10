@@ -15,12 +15,14 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from datetime import datetime, timedelta
 from unittest.mock import MagicMock
 
 import pandas as pd
 import pytest
+from flask import Flask
 from pytest_mock import MockerFixture
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select, table, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm.session import Session
 
@@ -1264,3 +1266,103 @@ def test_validate_stored_expression_rejects_subquery_around_jinja(
             None,
             "(SELECT password FROM ab_user LIMIT 1) {# x #}",
         )
+
+
+def _dataset_with_offset(offset: int, sqlalchemy_uri: str = "sqlite://") -> SqlaTable:
+    database = Database(
+        id=1,
+        database_name="test_db",
+        sqlalchemy_uri=sqlalchemy_uri,
+    )
+    column = TableColumn(column_name="ds", is_dttm=1, type="TIMESTAMP")
+    return SqlaTable(
+        table_name="test_table",
+        columns=[column],
+        main_dttm_col="ds",
+        database=database,
+        offset=offset,
+    )
+
+
+def _compiled_timestamp_expression(dataset: SqlaTable, time_grain: str) -> str:
+    expression = dataset.columns[0].get_timestamp_expression(time_grain=time_grain)
+    return str(expression.compile(compile_kwargs={"literal_binds": True}))
+
+
+@pytest.mark.parametrize(
+    "sqlalchemy_uri,shifted,unshifted",
+    [
+        (
+            "sqlite://",
+            "DATETIME(DATETIME(DATETIME(ds, '-4 hours'), 'start of day'), '+4 hours')",
+            "DATETIME(ds, 'start of day')",
+        ),
+        (
+            "postgresql://user:password@localhost/db",
+            "(DATE_TRUNC('day', (ds - INTERVAL '4' HOUR)) + INTERVAL '4' HOUR)",
+            "DATE_TRUNC('day', ds)",
+        ),
+        (
+            "mssql://user:password@localhost/db",
+            "DATEADD(HOUR, 4, "
+            "DATEADD(DAY, DATEDIFF(DAY, 0, DATEADD(HOUR, -4, ds)), 0))",
+            "DATEADD(DAY, DATEDIFF(DAY, 0, ds), 0)",
+        ),
+        (
+            "mysql://user:password@localhost/db",
+            "DATE_ADD(DATE(DATE_ADD(ds, INTERVAL -4 HOUR)), INTERVAL 4 HOUR)",
+            "DATE(ds)",
+        ),
+    ],
+)
+def test_get_timestamp_expression_truncates_on_dataset_hour_offset(
+    app: Flask,
+    sqlalchemy_uri: str,
+    shifted: str,
+    unshifted: str,
+) -> None:
+    """
+    The dataset Hour Offset has to reach the expression the database groups on,
+    on every dialect. Truncating the stored value and shifting only the label
+    puts rows in the bucket next door (apache/superset#40871).
+    """
+    offset_sql = _compiled_timestamp_expression(
+        _dataset_with_offset(-4, sqlalchemy_uri), "P1D"
+    )
+    assert offset_sql == shifted
+
+    # A dataset without an offset is untouched: the shift is not paid for by
+    # datasets that never asked for it.
+    assert (
+        _compiled_timestamp_expression(_dataset_with_offset(0, sqlalchemy_uri), "P1D")
+        == unshifted
+    )
+
+
+def test_get_timestamp_expression_offset_keeps_stored_time_frame() -> None:
+    """
+    The truncated value comes back in stored time, so the display shift in
+    ``normalize_dttm_col`` and the filter shift in ``get_time_filter`` still
+    apply exactly once each.
+
+    With offset -4, the row stored at 12:57 UTC is displayed at 08:57 and so
+    belongs to the 2026-06-02 bucket of the offset day. The expression returns
+    that bucket in stored time (04:00), which the display shift then renders as
+    the expected 2026-06-02 00:00.
+    """
+    dataset = _dataset_with_offset(-4)
+    expression = dataset.columns[0].get_timestamp_expression(time_grain="P1D")
+
+    engine = create_engine("sqlite://")
+    with engine.connect() as connection:
+        connection.execute(text("CREATE TABLE test_table (ds TIMESTAMP)"))
+        connection.execute(
+            text("INSERT INTO test_table VALUES ('2026-06-02 12:57:16')")
+        )
+        bucket = connection.execute(
+            select(expression).select_from(table("test_table"))
+        ).scalar()
+
+    assert bucket == datetime(2026, 6, 2, 4, 0)
+    # what normalize_dttm_col then renders for the user
+    assert pd.Timestamp(bucket) + timedelta(hours=-4) == pd.Timestamp("2026-06-02")

@@ -178,6 +178,10 @@ class KustoSqlEngineSpec(BaseEngineSpec):  # pylint: disable=abstract-method
     )
 
     @classmethod
+    def get_hour_offset_expression(cls, expression: str, hours: int) -> str:
+        return f"DATEADD(hour, {hours}, {expression})"
+
+    @classmethod
     def get_dbapi_exception_mapping(cls) -> dict[type[Exception], type[Exception]]:
         # pylint: disable=import-outside-toplevel,import-error
         import sqlalchemy_kusto.errors as kusto_exceptions
@@ -288,6 +292,11 @@ class KustoKqlEngineSpec(BaseEngineSpec):  # pylint: disable=abstract-method
         Convert from number of seconds since the epoch to a timestamp.
         """
         return "unixtime_seconds_todatetime({col})"
+
+    @classmethod
+    def get_hour_offset_expression(cls, expression: str, hours: int) -> str:
+        # KQL has no INTERVAL literal; datetime arithmetic uses timespan units
+        return f"datetime_add('hour', {hours}, {expression})"
 
     @classmethod
     def epoch_ms_to_dttm(cls) -> str:

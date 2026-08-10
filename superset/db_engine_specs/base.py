@@ -1147,6 +1147,7 @@ class BaseEngineSpec:  # pylint: disable=too-many-public-methods
         col: ColumnClause,
         pdf: str | None,
         time_grain: str | None,
+        offset_hours: int = 0,
     ) -> TimestampExpression:
         """
         Construct a TimestampExpression to be used in a SQLAlchemy query.
@@ -1154,23 +1155,13 @@ class BaseEngineSpec:  # pylint: disable=too-many-public-methods
         :param col: Target column for the TimestampExpression
         :param pdf: date format (seconds or milliseconds)
         :param time_grain: time grain, e.g. P1Y for 1 year
+        :param offset_hours: dataset hour offset the grain must be truncated on
         :return: TimestampExpression object
         """
         if time_grain:
-            type_ = str(getattr(col, "type", ""))
-            time_expr = cls.get_time_grain_expressions().get(time_grain)
-            if not time_expr:
-                raise NotImplementedError(
-                    f"No grain spec for {time_grain} for database {cls.engine}"
-                )
-            if type_ and "{func}" in time_expr:
-                date_trunc_function = cls._date_trunc_functions.get(type_)
-                if date_trunc_function:
-                    time_expr = time_expr.replace("{func}", date_trunc_function)
-            if type_ and "{type}" in time_expr:
-                date_trunc_function = cls._date_trunc_functions.get(type_)
-                if date_trunc_function:
-                    time_expr = time_expr.replace("{type}", type_)
+            time_expr = cls._get_time_grain_template(col, time_grain)
+            if offset_hours:
+                time_expr = cls._apply_hour_offset(time_expr, offset_hours)
         else:
             time_expr = "{col}"
 
@@ -1189,6 +1180,57 @@ class BaseEngineSpec:  # pylint: disable=too-many-public-methods
             time_expr = cls._apply_year_to_dttm(time_expr)
 
         return TimestampExpression(time_expr, col, type_=col.type)
+
+    @classmethod
+    def _get_time_grain_template(cls, col: ColumnClause, time_grain: str) -> str:
+        """
+        Resolve the engine's ``{col}`` template for ``time_grain``.
+        """
+        type_ = str(getattr(col, "type", ""))
+        time_expr = cls.get_time_grain_expressions().get(time_grain)
+        if not time_expr:
+            raise NotImplementedError(
+                f"No grain spec for {time_grain} for database {cls.engine}"
+            )
+        if type_ and "{func}" in time_expr:
+            date_trunc_function = cls._date_trunc_functions.get(type_)
+            if date_trunc_function:
+                time_expr = time_expr.replace("{func}", date_trunc_function)
+        if type_ and "{type}" in time_expr:
+            date_trunc_function = cls._date_trunc_functions.get(type_)
+            if date_trunc_function:
+                time_expr = time_expr.replace("{type}", type_)
+        return time_expr
+
+    @classmethod
+    def get_hour_offset_expression(cls, expression: str, hours: int) -> str:
+        """
+        Shift a timestamp expression by a whole number of hours.
+
+        The default is the SQL standard interval arithmetic; engines whose syntax
+        differs override this.
+
+        :param expression: the timestamp expression to shift
+        :param hours: signed number of hours to shift the expression by
+        """
+        operator = "+" if hours >= 0 else "-"
+        return f"({expression} {operator} INTERVAL '{abs(hours)}' HOUR)"
+
+    @classmethod
+    def _apply_hour_offset(cls, time_expr: str, offset_hours: int) -> str:
+        """
+        Truncate ``time_expr`` on the dataset's offset hours rather than on the
+        stored values.
+
+        The column is shifted into the offset frame before the grain function
+        truncates it, and the truncated value is shifted back so that it stays
+        expressed in stored time, like every other temporal expression Superset
+        builds. The result is then displayed and filtered by the existing offset
+        handling without being shifted twice.
+        """
+        shifted_col = cls.get_hour_offset_expression("{col}", offset_hours)
+        truncated = time_expr.replace("{col}", shifted_col)
+        return cls.get_hour_offset_expression(truncated, -offset_hours)
 
     @classmethod
     def _apply_year_to_dttm(cls, time_expr: str) -> str:

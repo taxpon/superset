@@ -265,6 +265,7 @@ class PostgresBaseEngineSpec(BaseEngineSpec):
         col: ColumnClause,
         pdf: str | None,
         time_grain: str | None,
+        offset_hours: int = 0,
     ) -> TimestampExpression:
         """
         Construct a timestamp expression while preserving pure ``DATE`` semantics.
@@ -276,7 +277,7 @@ class PostgresBaseEngineSpec(BaseEngineSpec):
 
         See https://github.com/apache/superset/issues/42254.
         """
-        expr = super().get_timestamp_expr(col, pdf, time_grain)
+        expr = super().get_timestamp_expr(col, pdf, time_grain, offset_hours)
         col_type = getattr(col, "type", None)
         # ``DateTime``/``TIMESTAMP`` are distinct SQLAlchemy types (not subclasses
         # of ``Date``), so this only matches pure ``DATE`` columns.

@@ -429,6 +429,10 @@ class MySQLEngineSpec(BasicParametersMixin, BaseEngineSpec):
         return "from_unixtime({col})"
 
     @classmethod
+    def get_hour_offset_expression(cls, expression: str, hours: int) -> str:
+        return f"DATE_ADD({expression}, INTERVAL {hours} HOUR)"
+
+    @classmethod
     def _extract_error_message(cls, ex: Exception) -> str:
         """Extract error message for queries"""
         message = str(ex)

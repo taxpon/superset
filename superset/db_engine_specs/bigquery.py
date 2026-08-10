@@ -661,6 +661,11 @@ class BigQueryEngineSpec(BaseEngineSpec):  # pylint: disable=too-many-public-met
         return "TIMESTAMP_MILLIS({col})"
 
     @classmethod
+    def get_hour_offset_expression(cls, expression: str, hours: int) -> str:
+        # BigQuery interval literals are unquoted
+        return f"({expression} + INTERVAL {hours} HOUR)"
+
+    @classmethod
     def df_to_sql(
         cls,
         database: Database,

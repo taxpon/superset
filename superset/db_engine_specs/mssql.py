@@ -164,6 +164,10 @@ class MssqlEngineSpec(BaseEngineSpec):
         return "dateadd(S, {col}, '1970-01-01')"
 
     @classmethod
+    def get_hour_offset_expression(cls, expression: str, hours: int) -> str:
+        return f"DATEADD(HOUR, {hours}, {expression})"
+
+    @classmethod
     def convert_dttm(
         cls, target_type: str, dttm: datetime, db_extra: Optional[dict[str, Any]] = None
     ) -> Optional[str]:

@@ -127,6 +127,11 @@ class SqliteEngineSpec(BaseEngineSpec):
         return "datetime({col}, 'unixepoch')"
 
     @classmethod
+    def get_hour_offset_expression(cls, expression: str, hours: int) -> str:
+        # SQLite has no INTERVAL literal; date arithmetic is a datetime() modifier
+        return f"DATETIME({expression}, '{hours:+d} hours')"
+
+    @classmethod
     def year_to_dttm(cls) -> str:
         # SQLite's date functions parse a 'YYYY-01-01' string just fine, but won't
         # accept a bare integer/real year (it's read as a Julian day number instead).

@@ -1383,3 +1383,104 @@ def test_base_spec_public_information_includes_supports_offset() -> None:
 
     assert "supports_offset" in info
     assert info["supports_offset"] is True
+
+
+@pytest.mark.parametrize(
+    "spec_module,spec_name,expected",
+    [
+        (
+            "superset.db_engine_specs.postgres",
+            "PostgresEngineSpec",
+            "(DATE_TRUNC('day', (ds - INTERVAL '4' HOUR)) + INTERVAL '4' HOUR)",
+        ),
+        (
+            "superset.db_engine_specs.sqlite",
+            "SqliteEngineSpec",
+            "DATETIME(DATETIME(DATETIME(ds, '-4 hours'), 'start of day'), '+4 hours')",
+        ),
+        (
+            "superset.db_engine_specs.mssql",
+            "MssqlEngineSpec",
+            "DATEADD(HOUR, 4, "
+            "DATEADD(DAY, DATEDIFF(DAY, 0, DATEADD(HOUR, -4, ds)), 0))",
+        ),
+        (
+            "superset.db_engine_specs.mysql",
+            "MySQLEngineSpec",
+            "DATE_ADD(DATE(DATE_ADD(ds, INTERVAL -4 HOUR)), INTERVAL 4 HOUR)",
+        ),
+        (
+            "superset.db_engine_specs.bigquery",
+            "BigQueryEngineSpec",
+            "(DATETIME_TRUNC((ds + INTERVAL -4 HOUR), DAY) + INTERVAL 4 HOUR)",
+        ),
+        (
+            "superset.db_engine_specs.kusto",
+            "KustoKqlEngineSpec",
+            "datetime_add('hour', 4, startofday(datetime_add('hour', -4, ds)))",
+        ),
+    ],
+)
+def test_get_timestamp_expr_applies_hour_offset(
+    spec_module: str, spec_name: str, expected: str
+) -> None:
+    """
+    A dataset hour offset shifts the column into the offset frame before the
+    grain function truncates it, and the truncated value is shifted back so it
+    stays expressed in stored time. Every engine reaches this through
+    ``get_timestamp_expr``, so the syntax of the shift is the engine's to
+    define, not the caller's to skip.
+    """
+    from importlib import import_module
+
+    spec = getattr(import_module(spec_module), spec_name)
+    col = Column("ds", types.DateTime)
+
+    expr = spec.get_timestamp_expr(col, None, "P1D", offset_hours=-4)
+    assert str(expr.compile(compile_kwargs={"literal_binds": True})) == expected
+
+
+def test_get_timestamp_expr_without_offset_is_unchanged() -> None:
+    """
+    Datasets with no offset keep the plain grain expression.
+    """
+    from superset.db_engine_specs.postgres import PostgresEngineSpec
+
+    col = Column("ds", types.DateTime)
+
+    expr = PostgresEngineSpec.get_timestamp_expr(col, None, "P1D")
+    assert (
+        str(expr.compile(compile_kwargs={"literal_binds": True}))
+        == "DATE_TRUNC('day', ds)"
+    )
+
+
+@pytest.mark.parametrize(
+    "hours,expected",
+    [
+        (-4, "(ds - INTERVAL '4' HOUR)"),
+        (4, "(ds + INTERVAL '4' HOUR)"),
+    ],
+)
+def test_base_hour_offset_expression_is_standard_sql(hours: int, expected: str) -> None:
+    """
+    The sign lives in the operator rather than in the interval literal, which
+    not every engine accepts.
+    """
+    assert BaseEngineSpec.get_hour_offset_expression("ds", hours) == expected
+
+
+def test_get_timestamp_expr_offset_wraps_the_converted_column() -> None:
+    """
+    For epoch columns the shift has to wrap the converted timestamp; shifting
+    the raw epoch number by an interval is not the same expression.
+    """
+    from superset.db_engine_specs.sqlite import SqliteEngineSpec
+
+    col = Column("ts", types.DateTime)
+
+    expr = SqliteEngineSpec.get_timestamp_expr(col, "epoch_s", "P1D", offset_hours=5)
+    assert str(expr.compile(compile_kwargs={"literal_binds": True})) == (
+        "DATETIME(DATETIME(DATETIME(datetime(ts, 'unixepoch'), '+5 hours'), "
+        "'start of day'), '-5 hours')"
+    )

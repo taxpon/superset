@@ -1136,6 +1136,10 @@ class TableColumn(AuditMixinNullable, ImportExportMixin, CertificationMixin, Mod
         """
         Return a SQLAlchemy Core element representation of self to be used in a query.
 
+        The dataset's hour offset is passed down so that the grain is truncated on
+        the offset values rather than on the stored ones; without it rows are
+        bucketed on unshifted boundaries and only their labels move.
+
         :param time_grain: Optional time grain, e.g. P1Y
         :param label: alias/label that column is expected to have
         :param template_processor: template processor
@@ -1167,7 +1171,9 @@ class TableColumn(AuditMixinNullable, ImportExportMixin, CertificationMixin, Mod
             col = literal_column(expression, type_=type_)
         else:
             col = column(self.column_name, type_=type_)
-        time_expr = self.db_engine_spec.get_timestamp_expr(col, pdf, time_grain)
+        time_expr = self.db_engine_spec.get_timestamp_expr(
+            col, pdf, time_grain, offset_hours=getattr(self.table, "offset", 0) or 0
+        )
         return self.database.make_sqla_column_compatible(time_expr, label)
 
     @property
@@ -1900,6 +1906,7 @@ class SqlaTable(
                 col=sqla_column,
                 pdf=pdf,
                 time_grain=time_grain,
+                offset_hours=self.offset or 0,
             )
         return self.make_sqla_column_compatible(sqla_column, label), generic_type
 
