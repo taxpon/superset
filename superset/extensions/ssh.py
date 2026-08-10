@@ -18,6 +18,7 @@
 import base64
 import binascii
 import logging
+import os
 import socket
 from io import StringIO
 from typing import TYPE_CHECKING
@@ -52,6 +53,99 @@ logger = logging.getLogger(__name__)
 # modern key types first (ed25519, ECDSA) and fall back to RSA, which is the
 # most permissive parser and the historical default in this codebase.
 _SSH_KEY_TYPES: tuple[type[PKey], ...] = (Ed25519Key, ECDSAKey, RSAKey)
+
+# Key types sshtunnel discovers from the SSH directories of the host Superset runs
+# on, keyed by the ``id_<name>`` file suffix it looks for. DSA is absent: paramiko
+# dropped ``DSSKey`` in 4.0, so no DSA key can be loaded at all.
+_SSHTUNNEL_DISCOVERED_KEY_TYPES: dict[str, type[PKey]] = {
+    "rsa": RSAKey,
+    "ecdsa": ECDSAKey,
+    "ed25519": Ed25519Key,
+}
+
+
+def _read_private_key_file(
+    pkey_file: str,
+    pkey_password: str | None = None,
+    key_type: type[PKey] | None = None,
+    logger: logging.Logger | None = None,
+) -> PKey | None:
+    """Replacement for :meth:`sshtunnel.SSHTunnelForwarder.read_private_key_file`.
+
+    sshtunnel's own implementation builds its candidate list from
+    ``paramiko.DSSKey``, which paramiko removed in 4.0, so it raises
+    ``AttributeError`` before it reads anything. This mirrors its behaviour and
+    contract (return the key, or ``None`` when nothing parses) over the key types
+    paramiko still supports.
+    """
+    key_types = (
+        (key_type,) if key_type else tuple(_SSHTUNNEL_DISCOVERED_KEY_TYPES.values())
+    )
+    for pkey_class in key_types:
+        try:
+            return pkey_class.from_private_key_file(pkey_file, password=pkey_password)
+        except PasswordRequiredException:
+            if logger:
+                logger.error("Password is required for key %s", pkey_file)
+            return None
+        except SSHException:
+            if logger:
+                logger.debug(
+                    "Private key file (%s) could not be loaded as type %s "
+                    "or bad password",
+                    pkey_file,
+                    pkey_class,
+                )
+    return None
+
+
+def _get_keys(
+    logger: logging.Logger | None = None,
+    host_pkey_directories: list[str] | None = None,
+    allow_agent: bool = False,
+) -> list[PKey]:
+    """Replacement for :meth:`sshtunnel.SSHTunnelForwarder.get_keys`.
+
+    Same reason as :func:`_read_private_key_file`: sshtunnel enumerates
+    ``paramiko.DSSKey`` unconditionally, and ``get_keys`` is on the path of every
+    ``open_tunnel`` call via ``_consolidate_auth``. Behaviour is otherwise
+    unchanged: agent keys when the caller allows the agent, followed by the
+    ``id_*`` files found in the searched directories.
+    """
+    keys: list[PKey] = (
+        sshtunnel.SSHTunnelForwarder.get_agent_keys(logger=logger)
+        if allow_agent
+        else []
+    )
+    for directory in host_pkey_directories or [sshtunnel.DEFAULT_SSH_DIRECTORY]:
+        for keytype, key_class in _SSHTUNNEL_DISCOVERED_KEY_TYPES.items():
+            pkey_file = os.path.expanduser(os.path.join(directory, f"id_{keytype}"))
+            try:
+                if not os.path.isfile(pkey_file):
+                    continue
+                if key := _read_private_key_file(
+                    pkey_file=pkey_file, key_type=key_class, logger=logger
+                ):
+                    keys.append(key)
+            except OSError as exc:
+                if logger:
+                    logger.warning(
+                        "Private key file %s check error: %s", pkey_file, exc
+                    )
+    if logger:
+        logger.info("%s key(s) loaded", len(keys))
+    return keys
+
+
+# sshtunnel 0.4.0 is the latest release and still reads paramiko.DSSKey, which
+# paramiko removed in 4.0; Superset needs paramiko >= 5 because that is where
+# ssh-rsa+SHA-1 signatures stop being accepted (GHSA-r374-rxx8-8654). The two
+# static methods that touch DSSKey are replaced with DSA-free equivalents so the
+# library keeps working; nothing else in sshtunnel references it.
+sshtunnel.SSHTunnelForwarder.get_keys = staticmethod(_get_keys)
+sshtunnel.SSHTunnelForwarder.read_private_key_file = staticmethod(
+    _read_private_key_file
+)
 
 
 def _load_private_key(pem: str, password: str | None) -> PKey:
