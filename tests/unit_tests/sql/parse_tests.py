@@ -1537,6 +1537,26 @@ def test_custom_dialect(app: None) -> None:
         # COMMENT ON parses as a typed exp.Comment node across dialects; it
         # writes to the catalog (pg_description on Postgres) so it is gated.
         ("COMMENT ON TABLE t IS 'note'", True),
+        # sqlglot has no structured node for CALL in any dialect, so every
+        # engine reaches the opaque exp.Command fallback and the procedure
+        # body (which may mutate) is invisible to node-type matching.
+        ("CALL some_proc()", True),
+        # Other statements that fall back to exp.Command on every dialect.
+        ("RENAME TABLE a TO b", True),
+        ("OPTIMIZE TABLE t", True),
+        ("VACUUM t", True),
+        ("PREPARE u AS UPDATE t SET x = 1", True),
+        ("EXECUTE my_plan", True),
+        # EXPLAIN ANALYZE executes the statement it wraps, so the wrapped
+        # statement decides on every dialect.
+        ("EXPLAIN ANALYZE UPDATE t SET x = 1", True),
+        ("EXPLAIN ANALYZE SELECT 1", False),
+        # Reads that also reach the command fallback must stay non-mutating:
+        # the guard is a keyword allowlist, not "anything sqlglot could not
+        # parse".
+        ("SHOW TABLES", False),
+        ("DESCRIBE t", False),
+        ("EXPLAIN SELECT 1", False),
     ],
 )
 def test_is_mutating(sql: str, engine: str, expected: bool) -> None:
@@ -1762,6 +1782,68 @@ def test_is_mutating_postgres_command_constructs(sql: str, expected: bool) -> No
     by command name so they cannot slip past the read-only gate.
     """
     assert SQLStatement(sql, "postgresql").is_mutating() == expected
+
+
+@pytest.mark.parametrize("engine", ["mysql", "mariadb", "sqlite", "starrocks"])
+@pytest.mark.parametrize(
+    "sql, expected",
+    [
+        # `REPLACE INTO` is an INSERT that deletes conflicting rows first. Only
+        # the dialects that accept the syntax parse it, and they parse it as an
+        # opaque exp.Command rather than an exp.Insert.
+        ("REPLACE INTO t VALUES (1)", True),
+        ("REPLACE INTO t (a) SELECT a FROM s", True),
+        # Negative control: REPLACE is also a scalar string function. As a
+        # function call it is nested inside an exp.Select, so it never reaches
+        # the head-keyword lookup and must stay a read.
+        ("SELECT REPLACE(a, 'x', 'y') FROM t", False),
+    ],
+)
+def test_is_mutating_replace_into(sql: str, engine: str, expected: bool) -> None:
+    """
+    `REPLACE INTO` mutates rows on the dialects that support it, and the
+    same-named string function must not be caught by the command-name lookup.
+    """
+    assert SQLStatement(sql, engine).is_mutating() is expected
+
+
+@pytest.mark.parametrize("engine", ["base", "hive", "presto", "mysql", "trino"])
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # A settings preamble is a read: on these dialects SET is how a query
+        # configures its own session, and it falls back to an opaque
+        # exp.Command, so the command-name lookup must not claim it. Only the
+        # PostgreSQL forms (SET ROLE / SET SESSION AUTHORIZATION, which change
+        # the effective user) are mutating, and they are scoped to that dialect.
+        "SET hivevar:desc='Legislators'",
+        "SET mapred.job.queue.name = default",
+    ],
+)
+def test_is_mutating_set_is_read_outside_postgres(engine: str, sql: str) -> None:
+    """
+    `SET` reaches the command fallback on most dialects, where it configures the
+    session of a read-only query and must not be classified as mutating.
+    """
+    assert SQLStatement(sql, engine).is_mutating() is False
+
+
+@pytest.mark.parametrize(
+    "engine, sql",
+    [
+        # T-SQL is the one dialect where sqlglot models EXECUTE as a node
+        # (exp.Execute) instead of the opaque command it produces elsewhere,
+        # so the head-keyword lookup never sees it.
+        ("mssql", "EXECUTE my_proc"),
+        ("mssql", "EXEC my_proc"),
+    ],
+)
+def test_is_mutating_tsql_execute_node(engine: str, sql: str) -> None:
+    """
+    `EXECUTE <proc>` runs a procedure body that may mutate, whether sqlglot
+    represents it as a structured node or as an opaque command.
+    """
+    assert SQLStatement(sql, engine).is_mutating() is True
 
 
 @pytest.mark.parametrize(
