@@ -14,12 +14,15 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
+import os
+from io import StringIO
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import paramiko
 import pytest
 import sshtunnel
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import dsa, ec
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.rsa import (
     generate_private_key as generate_rsa_key,
@@ -443,3 +446,140 @@ def test_ssh_tunnel_schema_round_trips_server_host_key() -> None:
     }
     loaded = DatabaseSSHTunnel().load(payload)
     assert loaded["server_host_key"] == authorized
+
+
+def _make_rsa_pem() -> str:
+    """Generate a fresh OpenSSH-format RSA private key PEM."""
+    return (
+        generate_rsa_key(public_exponent=65537, key_size=2048)
+        .private_bytes(
+            encoding=Encoding.PEM,
+            format=PrivateFormat.OpenSSH,
+            encryption_algorithm=NoEncryption(),
+        )
+        .decode()
+    )
+
+
+def _make_ecdsa_pem() -> str:
+    """Generate a fresh OpenSSH-format ECDSA (NIST P-256) private key PEM."""
+    return (
+        ec.generate_private_key(ec.SECP256R1())
+        .private_bytes(
+            encoding=Encoding.PEM,
+            format=PrivateFormat.OpenSSH,
+            encryption_algorithm=NoEncryption(),
+        )
+        .decode()
+    )
+
+
+def _make_dsa_pem() -> str:
+    """Generate a fresh PEM-format DSA private key, the type paramiko dropped."""
+    return (
+        dsa.generate_private_key(key_size=2048)
+        .private_bytes(
+            encoding=Encoding.PEM,
+            format=PrivateFormat.TraditionalOpenSSL,
+            encryption_algorithm=NoEncryption(),
+        )
+        .decode()
+    )
+
+
+def _write_key_file(directory: Path, name: str, pem: str) -> Path:
+    """Write a private key PEM to ``directory/name`` with key-file permissions."""
+    path = directory / name
+    path.write_text(pem)
+    path.chmod(0o600)
+    return path
+
+
+def test_paramiko_rejects_sha1_rsa_signatures() -> None:
+    """
+    GHSA-r374-rxx8-8654: paramiko's RSAKey accepted ``ssh-rsa``, i.e. RSA with
+    SHA-1, as a signature algorithm, so a weak signature or host key was verified
+    instead of being refused. From paramiko 5.0 SHA-1 is gone from
+    ``RSAKey.HASHES``, so neither signing nor verification can select it.
+    """
+    key = paramiko.RSAKey.generate(2048)
+    data = b"host key exchange payload"
+
+    assert "ssh-rsa" not in key.HASHES
+    assert "ssh-rsa-cert-v01@openssh.com" not in key.HASHES
+    assert not any(algorithm.name == "sha1" for algorithm in key.HASHES.values())
+
+    # Signing, and therefore verifying, an "ssh-rsa" signature is no longer
+    # something the key can be asked to do.
+    with pytest.raises(KeyError):
+        key.sign_ssh_data(data, "ssh-rsa")
+
+    # A modern algorithm still round-trips, so the rejection above is specific to
+    # SHA-1 rather than signature verification being broken outright.
+    sha256_signature = key.sign_ssh_data(data, "rsa-sha2-256")
+    sha256_signature.rewind()
+    assert key.verify_ssh_sig(data, sha256_signature) is True
+
+
+def test_sshtunnel_key_discovery_skips_dsa(tmp_path: Path) -> None:
+    """
+    sshtunnel 0.4.0 enumerates ``paramiko.DSSKey``, which paramiko removed in
+    4.0, so its key discovery raises ``AttributeError`` on paramiko >= 4 before it
+    reads anything. Superset replaces it: the key types paramiko still supports
+    are discovered, and DSA is simply not looked for.
+    """
+    _write_key_file(tmp_path, "id_rsa", _make_rsa_pem())
+    _write_key_file(tmp_path, "id_ecdsa", _make_ecdsa_pem())
+    # A DSA key is not discovered at all: paramiko can no longer load one, so
+    # leaving it out is the only possible behaviour.
+    _write_key_file(tmp_path, "id_dsa", _make_dsa_pem())
+
+    keys = sshtunnel.SSHTunnelForwarder.get_keys(
+        host_pkey_directories=[str(tmp_path)], allow_agent=False
+    )
+
+    assert sorted(type(key).__name__ for key in keys) == ["ECDSAKey", "RSAKey"]
+
+
+def test_sshtunnel_read_private_key_file_round_trips(tmp_path: Path) -> None:
+    """
+    The replacement for ``read_private_key_file`` keeps sshtunnel's contract:
+    the loaded key for a supported type, and ``None`` when nothing parses.
+    """
+    pem = _make_ed25519_pem()
+    path = _write_key_file(tmp_path, "id_ed25519", pem)
+
+    loaded = sshtunnel.SSHTunnelForwarder.read_private_key_file(pkey_file=str(path))
+    assert isinstance(loaded, Ed25519Key)
+    assert loaded == Ed25519Key.from_private_key(StringIO(pem))
+
+    (tmp_path / "garbage").write_text("not a private key")
+    assert (
+        sshtunnel.SSHTunnelForwarder.read_private_key_file(
+            pkey_file=str(tmp_path / "garbage")
+        )
+        is None
+    )
+
+
+def test_create_tunnel_builds_forwarder_without_mocking_sshtunnel(
+    tmp_path: Path,
+) -> None:
+    """
+    End-to-end through sshtunnel itself (no ``open_tunnel`` patch): building a
+    forwarder runs ``_consolidate_auth`` -> ``get_keys``, the code path that
+    raises ``AttributeError: module 'paramiko' has no attribute 'DSSKey'`` when
+    paramiko >= 4 meets an unadapted sshtunnel. No connection is opened, since
+    the forwarder only connects on ``start()``.
+    """
+    manager = _make_manager()
+    ssh_tunnel = _make_ssh_tunnel(_make_ed25519_pem())
+    ssh_tunnel.server_address = "127.0.0.1"
+
+    with patch.dict(os.environ, {"HOME": str(tmp_path)}):
+        forwarder = manager.create_tunnel(
+            ssh_tunnel, "postgresql://user:pass@db.example.com:5432/x"
+        )
+
+    assert isinstance(forwarder, sshtunnel.SSHTunnelForwarder)
+    assert any(isinstance(key, Ed25519Key) for key in forwarder.ssh_pkeys)

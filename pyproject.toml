@@ -96,7 +96,9 @@ dependencies = [
     "bottleneck", # recommended performance dependency for pandas, see https://pandas.pydata.org/docs/getting_started/install.html#performance-dependencies-recommended
     # --------------------------
     "parsedatetime",
-    "paramiko>=3.4.0, <4.0", # 4.0 removed DSSKey, still referenced by sshtunnel
+    # 5.0 stops accepting ssh-rsa+SHA-1 (GHSA-r374-rxx8-8654). It also removed
+    # DSSKey, which sshtunnel still reads; see superset/extensions/ssh.py.
+    "paramiko>=5.0.0, <6",
     "pgsanity",
     "Pillow>=11.0.0, <13",
     "polyline>=2.0.4, <3.0",
@@ -538,7 +540,7 @@ polyline = "2"
 # --------------------------------------------------------------
 
 # TODO REMOVE THESE DEPS FROM CODEBASE
-paramiko = "3"  # GPL
+paramiko = "5"  # GPL
 pyxlsb = "1"  # GPL
 
 [tool.uv.sources]
