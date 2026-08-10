@@ -87,14 +87,6 @@ jest.mock(
 );
 
 jest.mock(
-  'src/dashboard/components/menu/WithPopoverMenu',
-  () =>
-    ({ children }: { children: React.ReactNode }) => (
-      <div data-test="mock-with-popover-menu">{children}</div>
-    ),
-);
-
-jest.mock(
   'src/dashboard/components/DeleteComponentButton',
   () =>
     ({ onDelete }: { onDelete: () => void }) => (
@@ -190,8 +182,8 @@ test('should skip rendering HoverMenu and DeleteComponentButton when not in edit
 
 test('should render a WithPopoverMenu', () => {
   // don't count child DragDroppables
-  const { getByTestId } = setup({ component: rowWithoutChildren });
-  expect(getByTestId('mock-with-popover-menu')).toBeInTheDocument();
+  const { container } = setup({ component: rowWithoutChildren });
+  expect(container.querySelector('.with-popover-menu')).toBeInTheDocument();
 });
 
 test('should render a HoverMenu in editMode', () => {
@@ -219,8 +211,7 @@ test('should render a DeleteComponentButton in editMode', () => {
   expect(getByTestId('mock-delete-component-button')).toBeInTheDocument();
 });
 
-/* oxlint-disable-next-line jest/no-disabled-tests */
-test.skip('should render a BackgroundStyleDropdown when focused', () => {
+test('should render a BackgroundStyleDropdown when focused', () => {
   const { rerender } = setup({ component: rowWithoutChildren });
   expect(screen.queryByTestId('background-style-dropdown')).toBeFalsy();
 
