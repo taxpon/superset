@@ -51,18 +51,36 @@ class TagDAO(BaseDAO[Tag]):
         # striping and de-dupping
         clean_tag_names: set[str] = {tag.strip() for tag in tag_names}
 
-        for name in clean_tag_names:
-            type_ = TagType.custom
-            tag = TagDAO.get_by_name(name, type_)
+        type_ = TagType.custom
 
-            # Check if the association already exists
-            existing_tagged_object = (
-                db.session.query(TaggedObject)
-                .filter_by(object_id=object_id, object_type=object_type, tag=tag)
-                .first()
+        # resolve every requested tag in a single query
+        tags_by_name = {
+            tag.name: tag
+            for tag in db.session.query(Tag)
+            .filter(Tag.name.in_(list(clean_tag_names)), Tag.type == type_.name)
+            .all()
+        }
+        # tags that don't exist yet are created, one at a time, as ``get_by_name`` does
+        for name in clean_tag_names - set(tags_by_name):
+            tags_by_name[name] = get_tag(name, db.session, type_)
+
+        # find the existing associations for all the resolved tags in a single query
+        tag_ids = [tag.id for tag in tags_by_name.values()]
+        existing_tag_ids = {
+            tag_id
+            for (tag_id,) in db.session.query(TaggedObject.tag_id)
+            .filter(
+                TaggedObject.object_id == object_id,
+                TaggedObject.object_type == object_type,
+                TaggedObject.tag_id.in_(tag_ids),
             )
+            .all()
+        }
 
-            if not existing_tagged_object:
+        for name in clean_tag_names:
+            tag = tags_by_name[name]
+
+            if tag.id not in existing_tag_ids:
                 tagged_objects.append(
                     TaggedObject(object_id=object_id, object_type=object_type, tag=tag)
                 )

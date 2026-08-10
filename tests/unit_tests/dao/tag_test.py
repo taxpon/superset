@@ -15,7 +15,94 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from collections.abc import Iterator
+
 import pytest
+from sqlalchemy import event
+from sqlalchemy.orm.session import Session
+
+
+@pytest.fixture
+def statement_counter(session: Session) -> Iterator[list[str]]:
+    """
+    Count the statements issued against the in-memory metadata database.
+    """
+    statements: list[str] = []
+    engine = session.get_bind()
+
+    def before_cursor_execute(  # pylint: disable=too-many-arguments
+        conn, cursor, statement, parameters, context, executemany
+    ):
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", before_cursor_execute)
+    yield statements
+    event.remove(engine, "before_cursor_execute", before_cursor_execute)
+
+
+def test_create_custom_tagged_objects_query_count_is_constant(
+    session: Session, statement_counter: list[str]
+) -> None:
+    """
+    ``create_custom_tagged_objects`` must not issue queries per tag.
+    """
+    from superset.daos.tag import TagDAO
+    from superset.tags.models import ObjectType, Tag, TaggedObject, TagType
+
+    Tag.metadata.create_all(session.get_bind())  # pylint: disable=no-member
+
+    def count_for(object_id: int, tag_names: list[str]) -> int:
+        session.add_all(
+            Tag(name=name, type=TagType.custom)
+            for name in tag_names
+            if not session.query(Tag).filter(Tag.name == name).first()
+        )
+        session.commit()
+
+        statement_counter.clear()
+        TagDAO.create_custom_tagged_objects(
+            object_type=ObjectType.dashboard,
+            object_id=object_id,
+            tag_names=tag_names,
+        )
+        count = len(statement_counter)
+        session.commit()
+        return count
+
+    two_tags = count_for(1, ["tag 1", "tag 2"])
+    ten_tags = count_for(2, [f"tag {i}" for i in range(10)])
+
+    assert two_tags == ten_tags
+
+    # the associations were created, once each
+    assert session.query(TaggedObject).filter_by(object_id=1).count() == 2
+    assert session.query(TaggedObject).filter_by(object_id=2).count() == 10
+
+    # and re-tagging with an overlapping set doesn't duplicate them
+    count_for(1, ["tag 1", "tag 2", "tag 3"])
+    assert session.query(TaggedObject).filter_by(object_id=1).count() == 3
+
+
+def test_create_custom_tagged_objects_creates_missing_tags(session: Session) -> None:
+    from superset.daos.tag import TagDAO
+    from superset.tags.models import ObjectType, Tag, TaggedObject, TagType
+
+    Tag.metadata.create_all(session.get_bind())  # pylint: disable=no-member
+
+    TagDAO.create_custom_tagged_objects(
+        object_type=ObjectType.dashboard,
+        object_id=1,
+        # duplicates and surrounding whitespace are collapsed
+        tag_names=[" example tag ", "example tag", "other tag"],
+    )
+    session.commit()
+
+    assert {tag.name for tag in session.query(Tag).all()} == {
+        "example tag",
+        "other tag",
+    }
+    assert {tag.type for tag in session.query(Tag).all()} == {TagType.custom}
+    assert session.query(TaggedObject).filter_by(object_id=1).count() == 2
 
 
 def test_user_favorite_tag(mocker):
