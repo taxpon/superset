@@ -71,7 +71,6 @@ function renderButton(option: OptionProps) {
   const BACKGROUND_TEXT = t('background');
   return (
     <BackgroundStyleOption
-      data-test="background-style-dropdown"
       className={cx('background-style-option', option.className)}
     >
       {`${option.label} ${BACKGROUND_TEXT}`}
