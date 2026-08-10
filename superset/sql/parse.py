@@ -751,11 +751,15 @@ class SQLStatement(BaseSQLStatement[exp.Expression]):
         }
     )
 
-    # PostgreSQL constructs that sqlglot represents as an opaque ``exp.Command``
-    # (no structured AST). Each can mutate server state or wrap a DML body that
-    # would otherwise be detected by node-type matching. Used by
-    # ``is_mutating()``.
-    _POSTGRES_MUTATING_COMMAND_NAMES: frozenset[str] = frozenset(
+    # Constructs that sqlglot represents as an opaque ``exp.Command`` (no
+    # structured AST) for at least one dialect. Each can mutate server state or
+    # wrap a DML body that would otherwise be detected by node-type matching.
+    # Which statements fall back to ``exp.Command`` is a property of how
+    # complete sqlglot's grammar is for a given dialect, not of the statement's
+    # ability to mutate, so the set is matched for every dialect: a head
+    # keyword that means "mutation" where sqlglot models the statement means the
+    # same where it does not. Used by ``is_mutating()``.
+    _MUTATING_COMMAND_NAMES: frozenset[str] = frozenset(
         {
             "DO",  # PL/pgSQL anonymous block
             "PREPARE",  # PREPARE u AS UPDATE ... ; EXECUTE u
@@ -764,13 +768,12 @@ class SQLStatement(BaseSQLStatement[exp.Expression]):
             "COPY",  # server-side file ingest into a table
             "GRANT",
             "REVOKE",
-            # Only the command-fallback forms (e.g. SET ROLE / SET SESSION
-            # AUTHORIZATION, which change the effective user) reach here as an
-            # exp.Command. Structured `SET search_path = ...` /
-            # `SET statement_timeout = ...` parse as exp.Set and are NOT matched
-            # by this command-name path.
-            "SET",
-            "RESET",  # RESET ROLE / RESET ALL reverts SET; same class as SET
+            # MySQL/SQLite `REPLACE INTO t ...` is an INSERT that deletes
+            # conflicting rows; only these dialects model it, and neither of
+            # them models it as `exp.Insert`.
+            "REPLACE",
+            "RENAME",  # RENAME TABLE a TO b
+            "OPTIMIZE",  # OPTIMIZE TABLE t rewrites table storage
             "REFRESH",  # REFRESH MATERIALIZED VIEW
             "REINDEX",
             "VACUUM",
@@ -779,11 +782,16 @@ class SQLStatement(BaseSQLStatement[exp.Expression]):
             # (CREATE EXTENSION/FUNCTION...LANGUAGE C/PUBLICATION/etc.,
             # ALTER ROLE/SYSTEM/..., DROP EXTENSION/RULE/...). Well-formed
             # CREATE TABLE/ALTER TABLE/DROP TABLE are already caught by the
-            # node-type tuple; these entries close the fallback path.
+            # node-type tuple; these entries close the fallback path. ALTER
+            # also reaches here on Oracle and T-SQL, where sqlglot parses it as
+            # a command rather than an exp.Alter.
             "CREATE",
             "ALTER",
             "DROP",
-            "LOAD",  # LOAD '/path/lib.so' dlopens a shared library on the PG host
+            # `LOAD '/path/lib.so'` dlopens a shared library on the PostgreSQL
+            # host; `LOAD DATA INPATH ... INTO TABLE` ingests into a table on
+            # Hive/Spark.
+            "LOAD",
             # NOTE: `SHOW` is intentionally NOT included. It is a read (mutates
             # nothing), so classifying it as mutating would be wrong for every
             # is_mutating()/has_mutation() consumer (the commit decision, the
@@ -793,6 +801,25 @@ class SQLStatement(BaseSQLStatement[exp.Expression]):
             # already blocks version()/pg_read_file), not in the mutation check.
         }
     )
+
+    # Command names that only mean "mutation" on specific dialects, because the
+    # same head keyword is a read elsewhere. Matched in addition to
+    # ``_MUTATING_COMMAND_NAMES`` for the dialect at hand.
+    _DIALECT_MUTATING_COMMAND_NAMES: dict[Dialects, frozenset[str]] = {
+        # On PostgreSQL only the command-fallback forms of SET (e.g. SET ROLE /
+        # SET SESSION AUTHORIZATION, which change the effective user) reach
+        # here; structured `SET search_path = ...` / `SET statement_timeout =
+        # ...` parse as exp.Set and are not matched by the command-name path.
+        # Elsewhere SET is how a query sets its own session variables — Hive's
+        # `SET hivevar:x='y'` falls back to an exp.Command — so flagging it
+        # would block read-only queries that carry a settings preamble.
+        Dialects.POSTGRES: frozenset(
+            {
+                "SET",
+                "RESET",  # RESET ROLE / RESET ALL reverts SET; same class
+            }
+        ),
+    }
 
     # Dialects where `SELECT ... INTO target` is CTAS (creates a table, and so
     # mutates schema). Elsewhere the same syntax assigns into a variable and is
@@ -947,6 +974,10 @@ class SQLStatement(BaseSQLStatement[exp.Expression]):
             exp.Copy,  # COPY <table> FROM/TO (server-side file ingest)
             exp.Grant,
             exp.Revoke,
+            # T-SQL models `EXECUTE <proc>` as a node instead of the opaque
+            # command every other dialect falls back to; the procedure body
+            # may mutate either way.
+            exp.Execute,
             # COMMENT ON TABLE/COLUMN/etc. writes to system catalog pg_description.
             exp.Comment,
         )
@@ -986,30 +1017,34 @@ class SQLStatement(BaseSQLStatement[exp.Expression]):
         ):
             return True
 
-        # depending on the dialect (Oracle, MS SQL) the `ALTER` is parsed as a
-        # command, not an expression - check at root level
-        if isinstance(self._parsed, exp.Command) and self._parsed.name == "ALTER":
-            return True  # pragma: no cover
+        # Constructs that sqlglot represents as an opaque `exp.Command` rather
+        # than a structured AST. Each of these can mutate state or wrap a DML
+        # body that would otherwise be detected. The `.name` attribute on
+        # `exp.Command` preserves the source-case of the head keyword (so
+        # `create extension ...` would yield `'create'`), which means the set
+        # lookup must be case-insensitive. This is checked for every dialect:
+        # falling back to `exp.Command` is a gap in sqlglot's grammar for the
+        # dialect at hand, and every dialect has such gaps (e.g. `CALL` is an
+        # `exp.Command` on all of them), so gating the check on one dialect
+        # left the read-only guard open on all the others.
+        if isinstance(self._parsed, exp.Command):
+            command_names = self._MUTATING_COMMAND_NAMES
+            if self._dialect is not None:
+                command_names |= self._DIALECT_MUTATING_COMMAND_NAMES.get(
+                    self._dialect,
+                    frozenset(),
+                )
+            if self._parsed.name.upper() in command_names:
+                return True
 
-        # PostgreSQL constructs that sqlglot represents as an opaque
-        # `exp.Command` rather than a structured AST. Each of these can mutate
-        # state or wrap a DML body that would otherwise be detected. The
-        # `.name` attribute on `exp.Command` preserves the source-case of the
-        # head keyword (so `create extension ...` would yield `'create'`),
-        # which means the set lookup must be case-insensitive.
+        # `EXPLAIN ANALYZE` actually runs the statement it wraps on PostgreSQL
+        # and other engines (see
+        # https://www.postgresql.org/docs/current/sql-explain.html), so the
+        # wrapped statement decides. Recursing keeps `EXPLAIN ANALYZE SELECT`
+        # non-mutating on every dialect.
         if (
-            self._dialect == Dialects.POSTGRES
-            and isinstance(self._parsed, exp.Command)
-            and self._parsed.name.upper() in self._POSTGRES_MUTATING_COMMAND_NAMES
-        ):
-            return True
-
-        # Postgres runs DMLs prefixed by `EXPLAIN ANALYZE`, see
-        # https://www.postgresql.org/docs/current/sql-explain.html
-        if (
-            self._dialect == Dialects.POSTGRES
-            and isinstance(self._parsed, exp.Command)
-            and self._parsed.name == "EXPLAIN"
+            isinstance(self._parsed, exp.Command)
+            and self._parsed.name.upper() == "EXPLAIN"
             and self._parsed.expression.name.upper().startswith("ANALYZE ")
         ):
             analyzed_sql = self._parsed.expression.name[len("ANALYZE ") :]
