@@ -17,11 +17,15 @@
 
 # pylint: disable=line-too-long, import-outside-toplevel, protected-access, invalid-name
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from typing import Any, Optional
 from unittest import mock
 
 import pytest
+from flask import Flask, g
+from flask.ctx import _AppCtxGlobals
 from pytest_mock import MockerFixture
 from sqlalchemy import select
 from sqlalchemy.engine.url import make_url
@@ -711,20 +715,23 @@ def test_get_view_names_excludes_materialized_views() -> None:
     assert "MATERIALIZED VIEW" not in executed_query
 
 
-def _patch_bq_fetch_deps(
-    mocker: MockerFixture, max_mb: int = 200
-) -> tuple[mock.MagicMock, mock.MagicMock]:
-    """Helper to patch Flask g and current_app for BigQuery fetch_data tests."""
-    flask_g = mocker.patch("superset.db_engine_specs.bigquery.g")
-    app = mocker.patch("superset.db_engine_specs.bigquery.current_app")
-    # Make current_app truthy and .config.get() return a plain int
-    app.__bool__ = mock.Mock(return_value=True)
-    app.config = mock.MagicMock()
-    app.config.get = mock.Mock(return_value=max_mb)
-    return flask_g, app
+@contextmanager
+def _bq_fetch_context(app: Flask, max_mb: int = 200) -> Iterator[_AppCtxGlobals]:
+    """
+    Run ``fetch_data`` under a request context with a known memory budget.
+
+    ``fetch_data`` records the memory-limit flags on ``g`` only when
+    ``has_request_context()`` is true, and reads ``BQ_FETCH_MAX_MB`` from the
+    live config, so both have to be real for the flags to be observable.
+    """
+    with (
+        app.test_request_context(),
+        mock.patch.dict(app.config, {"BQ_FETCH_MAX_MB": max_mb}),
+    ):
+        yield g
 
 
-def test_fetch_data_within_memory_limit(mocker: MockerFixture) -> None:
+def test_fetch_data_within_memory_limit(app: Flask) -> None:
     """
     Test that fetch_data returns all rows when the result fits within the
     configured memory limit.
@@ -737,16 +744,15 @@ def test_fetch_data_within_memory_limit(mocker: MockerFixture) -> None:
     # First fetchmany returns all rows; the result set is smaller than limit
     cursor.fetchmany.return_value = rows
 
-    flask_g, _ = _patch_bq_fetch_deps(mocker, max_mb=200)
+    with _bq_fetch_context(app, max_mb=200) as flask_g:
+        result = BigQueryEngineSpec.fetch_data(cursor, limit=100)
 
-    result = BigQueryEngineSpec.fetch_data(cursor, limit=100)
-
-    assert result == rows
-    assert flask_g.bq_memory_limited is False
-    assert flask_g.bq_memory_limited_row_count == 3
+        assert result == rows
+        assert flask_g.bq_memory_limited is False
+        assert flask_g.bq_memory_limited_row_count == 3
 
 
-def test_fetch_data_truncated_by_memory_limit(mocker: MockerFixture) -> None:
+def test_fetch_data_truncated_by_memory_limit(app: Flask) -> None:
     """
     Test that fetch_data truncates results and sets the memory_limited flag
     when the memory budget is exceeded.
@@ -763,16 +769,15 @@ def test_fetch_data_truncated_by_memory_limit(mocker: MockerFixture) -> None:
     cursor.fetchmany.return_value = first_batch
 
     # 1 MB budget: first batch exceeds it, so remaining_rows <= 0
-    flask_g, _ = _patch_bq_fetch_deps(mocker, max_mb=1)
+    with _bq_fetch_context(app, max_mb=1) as flask_g:
+        result = BigQueryEngineSpec.fetch_data(cursor, limit=None)
 
-    result = BigQueryEngineSpec.fetch_data(cursor, limit=None)
-
-    assert result == first_batch
-    assert flask_g.bq_memory_limited is True
-    assert flask_g.bq_memory_limited_row_count == len(first_batch)
+        assert result == first_batch
+        assert flask_g.bq_memory_limited is True
+        assert flask_g.bq_memory_limited_row_count == len(first_batch)
 
 
-def test_fetch_data_empty_result(mocker: MockerFixture) -> None:
+def test_fetch_data_empty_result(app: Flask) -> None:
     """
     Test that fetch_data handles an empty result set gracefully.
     """
@@ -781,16 +786,15 @@ def test_fetch_data_empty_result(mocker: MockerFixture) -> None:
     cursor = mock.MagicMock()
     cursor.fetchmany.return_value = []
 
-    flask_g, _ = _patch_bq_fetch_deps(mocker, max_mb=200)
+    with _bq_fetch_context(app, max_mb=200) as flask_g:
+        result = BigQueryEngineSpec.fetch_data(cursor, limit=100)
 
-    result = BigQueryEngineSpec.fetch_data(cursor, limit=100)
-
-    assert result == []
-    assert flask_g.bq_memory_limited is False
-    assert flask_g.bq_memory_limited_row_count == 0
+        assert result == []
+        assert flask_g.bq_memory_limited is False
+        assert flask_g.bq_memory_limited_row_count == 0
 
 
-def test_fetch_data_fallback_on_exception(mocker: MockerFixture) -> None:
+def test_fetch_data_fallback_on_exception(app: Flask) -> None:
     """
     Test that fetch_data falls back to the parent implementation when the
     progressive fetch raises an exception.
@@ -802,16 +806,15 @@ def test_fetch_data_fallback_on_exception(mocker: MockerFixture) -> None:
     cursor.fetchall.return_value = [(1, "a"), (2, "b")]
     cursor.description = [("col1", None), ("col2", None)]
 
-    flask_g, _ = _patch_bq_fetch_deps(mocker, max_mb=200)
+    with _bq_fetch_context(app, max_mb=200) as flask_g:
+        result = BigQueryEngineSpec.fetch_data(cursor, limit=None)
 
-    result = BigQueryEngineSpec.fetch_data(cursor, limit=None)
-
-    assert result == [(1, "a"), (2, "b")]
-    assert flask_g.bq_memory_limited is False
-    assert flask_g.bq_memory_limited_row_count == 2
+        assert result == [(1, "a"), (2, "b")]
+        assert flask_g.bq_memory_limited is False
+        assert flask_g.bq_memory_limited_row_count == 2
 
 
-def test_fetch_data_converts_bigquery_row_objects(mocker: MockerFixture) -> None:
+def test_fetch_data_converts_bigquery_row_objects(app: Flask) -> None:
     """
     Test that BigQuery Row objects are converted to plain values.
     """
@@ -833,12 +836,11 @@ def test_fetch_data_converts_bigquery_row_objects(mocker: MockerFixture) -> None
     cursor = mock.MagicMock()
     cursor.fetchmany.return_value = rows
 
-    flask_g, _ = _patch_bq_fetch_deps(mocker, max_mb=200)
+    with _bq_fetch_context(app, max_mb=200) as flask_g:
+        result = BigQueryEngineSpec.fetch_data(cursor, limit=100)
 
-    result = BigQueryEngineSpec.fetch_data(cursor, limit=100)
-
-    assert result == [(1, "a"), (2, "b")]
-    assert flask_g.bq_memory_limited is False
+        assert result == [(1, "a"), (2, "b")]
+        assert flask_g.bq_memory_limited is False
 
 
 def test_string_literal_with_apostrophe() -> None:
