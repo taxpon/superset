@@ -314,6 +314,9 @@ class BigQueryEngineSpec(BaseEngineSpec):  # pylint: disable=too-many-public-met
         "TIMESTAMP": "TIMESTAMP_TRUNC",
     }
 
+    # BigQuery interval literals take an unquoted integer
+    _hour_offset_expression = "({col} + INTERVAL {hours} HOUR)"
+
     _time_grain_expressions = {
         None: "{col}",
         TimeGrain.SECOND: "CAST(TIMESTAMP_SECONDS("

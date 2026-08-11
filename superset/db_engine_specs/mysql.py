@@ -250,6 +250,9 @@ class MySQLEngineSpec(BasicParametersMixin, BaseEngineSpec):
         DECIMAL: lambda val: Decimal(val) if isinstance(val, str) else val
     }
 
+    # MySQL interval literals take an unquoted integer
+    _hour_offset_expression = "DATE_ADD({col}, INTERVAL {hours} HOUR)"
+
     _time_grain_expressions = {
         None: "{col}",
         TimeGrain.SECOND: "DATE_FORMAT({col}, '%Y-%m-%d %H:%i:%s')",

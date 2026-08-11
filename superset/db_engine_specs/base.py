@@ -400,6 +400,12 @@ class BaseEngineSpec:  # pylint: disable=too-many-public-methods
 
     _date_trunc_functions: dict[str, str] = {}
     _time_grain_expressions: dict[str | None, str] = {}
+    # SQL for shifting a timestamp expression by a (signed) number of hours,
+    # with ``{col}`` the expression to shift and ``{hours}`` the number of hours.
+    # The default is the SQL standard interval form; engines whose date
+    # arithmetic differs override it, and engines that cannot express the shift
+    # at all set it to ``None``.
+    _hour_offset_expression: str | None = "({col} + INTERVAL '{hours}' HOUR)"
     _default_column_type_mappings: tuple[ColumnTypeMapping, ...] = (
         (
             re.compile(r"^string", re.IGNORECASE),
@@ -1140,6 +1146,25 @@ class BaseEngineSpec:  # pylint: disable=too-many-public-methods
 
         """  # noqa: E501
         return database.get_sqla_engine(catalog=catalog, schema=schema, source=source)
+
+    @classmethod
+    def get_hour_offset_expr(cls, expr: str, hours: int) -> str | None:
+        """
+        SQL for ``expr`` shifted by ``hours`` hours.
+
+        Used to apply a dataset's "Hour Offset" to a temporal column before a time
+        grain truncates it, so that rows are bucketed on the same timestamps they
+        are labelled with.
+
+        :param expr: the expression to shift, which may itself be a template
+        :param hours: signed number of hours to shift by
+        :return: the shifted expression, or ``None`` if the engine cannot express it
+        """
+        if not cls._hour_offset_expression:
+            return None
+        return cls._hour_offset_expression.replace("{hours}", str(hours)).replace(
+            "{col}", expr
+        )
 
     @classmethod
     def get_timestamp_expr(

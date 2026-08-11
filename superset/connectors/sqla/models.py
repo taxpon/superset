@@ -1167,8 +1167,48 @@ class TableColumn(AuditMixinNullable, ImportExportMixin, CertificationMixin, Mod
             col = literal_column(expression, type_=type_)
         else:
             col = column(self.column_name, type_=type_)
-        time_expr = self.db_engine_spec.get_timestamp_expr(col, pdf, time_grain)
+        time_expr = self._get_truncated_expr(col, pdf, time_grain)
         return self.database.make_sqla_column_compatible(time_expr, label)
+
+    def _get_truncated_expr(
+        self,
+        col: ColumnClause,
+        pdf: str | None,
+        time_grain: str | None,
+    ) -> TimestampExpression:
+        """
+        Truncate ``col`` to ``time_grain`` in the dataset's Hour Offset time frame.
+
+        Truncation is not offset invariant: bucketing an unshifted column and then
+        labelling the buckets with the offset applied puts rows in a bucket whose
+        boundaries are not the ones the label names. The shift therefore has to
+        happen in the database, around the grain expression: the column is shifted
+        by the offset, truncated, then shifted back, which leaves the result in the
+        unshifted frame every other part of the query works in — the time filter
+        bounds in ``ExploreMixin.get_time_filter`` and the single display-side shift
+        in ``superset.utils.core.normalize_dttm_col`` — so the offset is still
+        applied exactly once.
+        """
+        db_engine_spec = self.db_engine_spec
+        offset_hours = getattr(self.table, "offset", 0) or 0
+        if not (time_grain and offset_hours):
+            return db_engine_spec.get_timestamp_expr(col, pdf, time_grain)
+
+        # the offset applies to a timestamp, so any epoch/date format conversion
+        # has to be resolved before shifting
+        dttm_expr = db_engine_spec.get_timestamp_expr(col, pdf, None)
+        shifted = db_engine_spec.get_hour_offset_expr(dttm_expr.name, offset_hours)
+        unshifted = db_engine_spec.get_hour_offset_expr("{col}", -offset_hours)
+        if shifted is None or unshifted is None:
+            # the engine cannot express the shift in SQL
+            return db_engine_spec.get_timestamp_expr(col, pdf, time_grain)
+
+        truncated = db_engine_spec.get_timestamp_expr(
+            TimestampExpression(shifted, col, type_=col.type),
+            None,
+            time_grain,
+        )
+        return TimestampExpression(unshifted, truncated, type_=truncated.type)
 
     @property
     def data(self) -> dict[str, Any]:

@@ -144,6 +144,8 @@ class KustoSqlEngineSpec(BaseEngineSpec):  # pylint: disable=abstract-method
         ],
     }
 
+    _hour_offset_expression = "DATEADD(hour, {hours}, {col})"
+
     _time_grain_expressions = {
         None: "{col}",
         TimeGrain.SECOND: "DATEADD(second, \
@@ -222,6 +224,8 @@ class KustoKqlEngineSpec(BaseEngineSpec):  # pylint: disable=abstract-method
     allows_subqueries = True
     allows_sql_comments = False
     run_multiple_statements_as_one = True
+
+    _hour_offset_expression = "datetime_add('hour', {hours}, {col})"
 
     _time_grain_expressions = {
         None: "{col}",
