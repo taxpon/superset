@@ -91,6 +91,8 @@ class MssqlEngineSpec(BaseEngineSpec):
     allows_cte_in_subquery = False
     supports_multivalues_insert = True
 
+    _hour_offset_expression = "DATEADD(HOUR, {hours}, {col})"
+
     _time_grain_expressions = {
         None: "{col}",
         TimeGrain.SECOND: "DATEADD(SECOND, \

@@ -57,6 +57,8 @@ class SqliteEngineSpec(BaseEngineSpec):
         "notes": "No additional library needed. SQLite is bundled with Python.",
     }
 
+    _hour_offset_expression = "DATETIME({col}, '{hours} hours')"
+
     _time_grain_expressions = {
         None: "{col}",
         TimeGrain.SECOND: "DATETIME(STRFTIME('%Y-%m-%dT%H:%M:%S', {col}))",

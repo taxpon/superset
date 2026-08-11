@@ -21,6 +21,7 @@ import pandas as pd
 import pytest
 from pytest_mock import MockerFixture
 from sqlalchemy import create_engine
+from sqlalchemy.engine.url import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm.session import Session
 
@@ -1264,3 +1265,103 @@ def test_validate_stored_expression_rejects_subquery_around_jinja(
             None,
             "(SELECT password FROM ab_user LIMIT 1) {# x #}",
         )
+
+
+def _compile_timestamp_expression(
+    sqlalchemy_uri: str,
+    offset: int,
+    time_grain: str | None,
+) -> str:
+    """
+    Compile the temporal expression of a dataset with an "Hour Offset".
+    """
+    database = Database(database_name="my_db", sqlalchemy_uri=sqlalchemy_uri)
+    table = SqlaTable(table_name="my_table", database=database, offset=offset)
+    column = TableColumn(
+        column_name="ds",
+        type="TIMESTAMP",
+        is_dttm=True,
+        table=table,
+    )
+    expression = column.get_timestamp_expression(time_grain=time_grain)
+    dialect = make_url(sqlalchemy_uri).get_dialect()()
+    return str(
+        expression.compile(dialect=dialect, compile_kwargs={"literal_binds": True})
+    )
+
+
+@pytest.mark.parametrize(
+    "sqlalchemy_uri, offset, time_grain, expected",
+    [
+        # the offset is applied inside the grain expression, and undone outside it,
+        # so that the values stay in the frame the time filter and the display-side
+        # shift both use
+        (
+            "postgresql://user:pass@host/db",
+            -4,
+            "P1D",
+            "(DATE_TRUNC('day', (ds + INTERVAL '-4' HOUR)) + INTERVAL '4' HOUR)",
+        ),
+        (
+            "mysql://user:pass@host/db",
+            -4,
+            "P1D",
+            "DATE_ADD(DATE(DATE_ADD(ds, INTERVAL -4 HOUR)), INTERVAL 4 HOUR)",
+        ),
+        (
+            "sqlite://",
+            5,
+            "PT1H",
+            "DATETIME(DATETIME(STRFTIME('%Y-%m-%dT%H:00:00', "
+            "DATETIME(ds, '5 hours'))), '-5 hours')",
+        ),
+        (
+            "mssql://user:pass@host/db",
+            -4,
+            "P1D",
+            "DATEADD(HOUR, 4, DATEADD(DAY, "
+            "DATEDIFF(DAY, 0, DATEADD(HOUR, -4, ds)), 0))",
+        ),
+    ],
+)
+def test_get_timestamp_expression_with_offset(
+    sqlalchemy_uri: str,
+    offset: int,
+    time_grain: str | None,
+    expected: str,
+) -> None:
+    """
+    Test that the dataset "Hour Offset" is applied before the time grain truncates.
+    """
+    assert expected in _compile_timestamp_expression(sqlalchemy_uri, offset, time_grain)
+
+
+@pytest.mark.parametrize(
+    "sqlalchemy_uri, offset, time_grain, expected",
+    [
+        # no offset: the expression is the plain grain expression
+        ("postgresql://user:pass@host/db", 0, "P1D", "DATE_TRUNC('day', ds)"),
+        ("mysql://user:pass@host/db", 0, "P1D", "DATE(ds)"),
+        ("sqlite://", 0, "PT1H", "STRFTIME('%Y-%m-%dT%H:00:00', ds)"),
+        ("mssql://user:pass@host/db", 0, "P1D", "DATEDIFF(DAY, 0, ds)"),
+        # no grain: nothing truncates, so the display-side shift is enough and the
+        # column is left untouched
+        ("postgresql://user:pass@host/db", -4, None, "ds"),
+        ("mysql://user:pass@host/db", -4, None, "ds"),
+        ("sqlite://", -4, None, "ds"),
+        ("mssql://user:pass@host/db", -4, None, "ds"),
+    ],
+)
+def test_get_timestamp_expression_without_offset_shift(
+    sqlalchemy_uri: str,
+    offset: int,
+    time_grain: str | None,
+    expected: str,
+) -> None:
+    """
+    Test that expressions that need no offset shift are left as they were.
+    """
+    compiled = _compile_timestamp_expression(sqlalchemy_uri, offset, time_grain)
+    assert expected in compiled
+    for fragment in ("INTERVAL", "DATEADD(HOUR", "hours"):
+        assert fragment not in compiled
