@@ -16,10 +16,12 @@
 # under the License.
 """Unit tests for resource-level authorization in QueryEstimationCommand."""
 
+import warnings
 from typing import cast
 from unittest.mock import MagicMock, patch
 
 import pytest
+from sqlalchemy.orm.session import Session
 
 from superset.commands.sql_lab.estimate import (
     EstimateQueryCostType,
@@ -63,7 +65,7 @@ def test_validate_raises_when_database_not_found(
     mock_security_manager: MagicMock,
 ) -> None:
     """404 is raised before the access check when the database does not exist."""
-    mock_db.session.query.return_value.get.return_value = None
+    mock_db.session.get.return_value = None
 
     command = QueryEstimationCommand(_make_params())
     with pytest.raises(SupersetErrorException) as exc_info:
@@ -86,7 +88,7 @@ def test_validate_raises_when_database_access_denied(
 ) -> None:
     """SupersetSecurityException propagates when raise_for_access denies access."""
     mock_database = MagicMock()
-    mock_db.session.query.return_value.get.return_value = mock_database
+    mock_db.session.get.return_value = mock_database
     mock_security_manager.raise_for_access.side_effect = _security_exception()
 
     command = QueryEstimationCommand(_make_params())
@@ -111,7 +113,7 @@ def test_validate_succeeds_for_authorised_user(
 ) -> None:
     """validate() completes without error when access is granted."""
     mock_database = MagicMock()
-    mock_db.session.query.return_value.get.return_value = mock_database
+    mock_db.session.get.return_value = mock_database
     mock_security_manager.raise_for_access.return_value = None
 
     command = QueryEstimationCommand(_make_params())
@@ -136,7 +138,7 @@ def test_raise_for_access_called_with_correct_database(
     """The database object fetched from the session is passed to raise_for_access."""
     mock_database = MagicMock()
     mock_database.id = 42
-    mock_db.session.query.return_value.get.return_value = mock_database
+    mock_db.session.get.return_value = mock_database
     mock_security_manager.raise_for_access.return_value = None
 
     command = QueryEstimationCommand(_make_params(database_id=42))
@@ -401,7 +403,7 @@ def test_run_wraps_raw_jinja_undefined_error(
     from jinja2.exceptions import UndefinedError
 
     mock_database = MagicMock()
-    mock_db.session.query.return_value.get.return_value = mock_database
+    mock_db.session.get.return_value = mock_database
     mock_security_manager.raise_for_access.return_value = None
     mock_get_template_processor.return_value.process_template.side_effect = (
         UndefinedError("'foo' is undefined")
@@ -415,3 +417,46 @@ def test_run_wraps_raw_jinja_undefined_error(
 
     assert exc_info.value.status == 400
     assert exc_info.value.error.error_type == SupersetErrorType.GENERIC_COMMAND_ERROR
+
+
+# ---------------------------------------------------------------------------
+# The database is loaded through Session.get(), not legacy Query.get()
+# ---------------------------------------------------------------------------
+
+
+@patch("superset.commands.sql_lab.estimate.security_manager", new_callable=MagicMock)
+def test_validate_does_not_use_legacy_query_get(
+    mock_security_manager: MagicMock,
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``validate()`` must load the database through ``Session.get()``.
+
+    ``Query.get()`` is legacy in SQLAlchemy 1.4 and removed in 2.0; with the
+    2.0 deprecation stream enabled (as CI does via ``SQLALCHEMY_WARN_20=1``)
+    the legacy call emits ``LegacyAPIWarning``, which is promoted to an error
+    here and in ``pytest.ini``. The two forms share the session's identity map,
+    so the object returned is the same one.
+    """
+    import sqlalchemy.util.deprecations
+    from sqlalchemy.exc import LegacyAPIWarning
+
+    from superset import db
+    from superset.models.core import Database
+
+    monkeypatch.setattr(
+        sqlalchemy.util.deprecations, "SQLALCHEMY_WARN_20", True, raising=False
+    )
+
+    Database.metadata.create_all(session.get_bind())
+    database = Database(database_name="estimate_db", sqlalchemy_uri="sqlite://")
+    db.session.add(database)
+    db.session.flush()
+
+    command = QueryEstimationCommand(_make_params(database_id=database.id))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", LegacyAPIWarning)
+        command.validate()
+
+    assert command._database is database
+    mock_security_manager.raise_for_access.assert_called_once_with(database=database)

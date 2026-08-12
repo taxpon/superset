@@ -16,6 +16,7 @@
 # under the License.
 
 import copy
+import warnings
 from datetime import datetime
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -423,3 +424,46 @@ def test_override_columns_rename_flushes_delete_before_insert(
     db.session.flush()
     cols = db.session.query(TableColumn).filter_by(table_id=table.id).all()
     assert [c.column_name for c in cols] == ["new"]
+
+
+def test_find_dataset_metric_does_not_use_legacy_query_get(
+    session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``find_dataset_metric`` must load the metric through ``Session.get()``.
+
+    ``Query.get()`` is legacy in SQLAlchemy 1.4 and removed in 2.0; with the
+    2.0 deprecation stream enabled (as CI does via ``SQLALCHEMY_WARN_20=1``)
+    the legacy call emits ``LegacyAPIWarning``, which is promoted to an error
+    here and in ``pytest.ini``.
+    """
+    import sqlalchemy.util.deprecations
+    from sqlalchemy.exc import LegacyAPIWarning
+
+    from superset import db
+    from superset.connectors.sqla.models import SqlaTable, SqlMetric
+    from superset.models.core import Database
+
+    monkeypatch.setattr(
+        sqlalchemy.util.deprecations, "SQLALCHEMY_WARN_20", True, raising=False
+    )
+
+    SqlaTable.metadata.create_all(session.get_bind())
+    database = Database(database_name="metric_db", sqlalchemy_uri="sqlite://")
+    dataset = SqlaTable(table_name="metric_t", schema="main", database=database)
+    metric = SqlMetric(metric_name="count", expression="COUNT(*)", table=dataset)
+    db.session.add_all([database, dataset, metric])
+    db.session.flush()
+
+    with (
+        warnings.catch_warnings(),
+        patch.object(DatasetDAO, "find_by_id", return_value=dataset),
+    ):
+        warnings.simplefilter("error", LegacyAPIWarning)
+        found = DatasetDAO.find_dataset_metric(dataset.id, metric.id)
+        missing = DatasetDAO.find_dataset_metric(dataset.id, metric.id + 1000)
+
+    # Identity-map semantics are unchanged: the pending instance is returned,
+    # and an unknown id is still None rather than an error.
+    assert found is metric
+    assert missing is None
