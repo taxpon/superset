@@ -50,19 +50,35 @@ class TagDAO(BaseDAO[Tag]):
 
         # striping and de-dupping
         clean_tag_names: set[str] = {tag.strip() for tag in tag_names}
+        if not clean_tag_names:
+            return
+
+        type_ = TagType.custom
+
+        # resolve every tag in a single query, creating the ones that don't exist
+        tags_by_name = {
+            tag.name: tag
+            for tag in db.session.query(Tag)
+            .filter(Tag.name.in_(clean_tag_names), Tag.type == type_.name)
+            .all()
+        }
+        for name in clean_tag_names:
+            if name not in tags_by_name:
+                tags_by_name[name] = get_tag(name, db.session, type_)
+
+        # and look up the existing associations in a single query too
+        tagged_tag_ids = {
+            tagged_object.tag_id
+            for tagged_object in db.session.query(TaggedObject).filter(
+                TaggedObject.object_id == object_id,
+                TaggedObject.object_type == object_type,
+                TaggedObject.tag_id.in_([tag.id for tag in tags_by_name.values()]),
+            )
+        }
 
         for name in clean_tag_names:
-            type_ = TagType.custom
-            tag = TagDAO.get_by_name(name, type_)
-
-            # Check if the association already exists
-            existing_tagged_object = (
-                db.session.query(TaggedObject)
-                .filter_by(object_id=object_id, object_type=object_type, tag=tag)
-                .first()
-            )
-
-            if not existing_tagged_object:
+            tag = tags_by_name[name]
+            if tag.id not in tagged_tag_ids:
                 tagged_objects.append(
                     TaggedObject(object_id=object_id, object_type=object_type, tag=tag)
                 )

@@ -15,7 +15,11 @@
 # specific language governing permissions and limitations
 # under the License.
 
+from typing import Any
+
 import pytest
+from sqlalchemy import event
+from sqlalchemy.orm.session import Session
 
 
 def test_user_favorite_tag(mocker):
@@ -161,3 +165,58 @@ def test_create_tag_relationship(mocker):
     # Verify that the correct number of TaggedObjects are added to the session
     assert mock_session.add_all.call_count == 1
     assert len(mock_session.add_all.call_args[0][0]) == len(objects_to_tag)
+
+
+def test_create_custom_tagged_objects_statement_count(session: Session) -> None:
+    """The number of statements must not grow with the number of tags."""
+    from superset.daos.tag import TagDAO
+    from superset.tags.models import ObjectType, Tag, TaggedObject, TagType
+
+    engine = session.get_bind()
+    Tag.metadata.create_all(engine)
+
+    def count_statements(object_id: int, tag_names: list[str]) -> int:
+        statements: list[str] = []
+
+        def before_cursor_execute(  # pylint: disable=too-many-arguments
+            conn: Any,
+            cursor: Any,
+            statement: str,
+            parameters: Any,
+            context: Any,
+            executemany: bool,
+        ) -> None:
+            statements.append(statement)
+
+        session.flush()  # nothing pending, so the count is lookups only
+        event.listen(engine, "before_cursor_execute", before_cursor_execute)
+        try:
+            TagDAO.create_custom_tagged_objects(
+                ObjectType.dashboard, object_id, tag_names
+            )
+        finally:
+            event.remove(engine, "before_cursor_execute", before_cursor_execute)
+        session.flush()
+        return len(statements)
+
+    # the tags themselves already exist on the interactive path being measured
+    many_names = [f"tag_{i}" for i in range(10)]
+    session.add_all(Tag(name=name, type=TagType.custom) for name in many_names)
+    session.flush()
+
+    few = count_statements(1, ["tag_0", "tag_1"])
+    many = count_statements(2, many_names)
+    assert many == few, (
+        f"{len(many_names)} tags issued {many} statements, 2 tags issued {few}"
+    )
+
+    # behaviour is unchanged: one tagged object per tag, and no duplicates when
+    # the same tags are applied again
+    assert session.query(TaggedObject).filter_by(
+        object_id=2, object_type=ObjectType.dashboard
+    ).count() == len(many_names)
+    TagDAO.create_custom_tagged_objects(ObjectType.dashboard, 2, many_names)
+    session.flush()
+    assert session.query(TaggedObject).filter_by(
+        object_id=2, object_type=ObjectType.dashboard
+    ).count() == len(many_names)
