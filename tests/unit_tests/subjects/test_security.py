@@ -162,10 +162,8 @@ def test_raise_for_editorship_requeries_soft_deleted_resource(
     requested.id = 123
     persisted = _make_resource(editor_ids=[10])
     sm = _make_sm()
-    query = MagicMock()
-    query.execution_options.return_value.get.return_value = persisted
     session = MagicMock()
-    session.query.return_value = query
+    session.get.return_value = persisted
 
     monkeypatch.setattr("superset.models.helpers.SoftDeleteMixin", _SoftDeleteBase)
 
@@ -181,11 +179,11 @@ def test_raise_for_editorship_requeries_soft_deleted_resource(
         mock_session.return_value = session
         sm.raise_for_editorship(requested)
 
-    session.query.assert_called_once_with(_Resource)
-    query.execution_options.assert_called_once_with(
-        **{SKIP_VISIBILITY_FILTER_CLASSES: {_Resource}}
+    session.get.assert_called_once_with(
+        _Resource,
+        123,
+        execution_options={SKIP_VISIBILITY_FILTER_CLASSES: {_Resource}},
     )
-    query.execution_options.return_value.get.assert_called_once_with(123)
 
 
 # ---------------------------------------------------------------------------

@@ -26,6 +26,7 @@ here instead of reaching that function.
 from __future__ import annotations
 
 import pytest
+from freezegun import freeze_time
 
 from superset.commands.chart.exceptions import TimeRangeParseFailError
 from superset.mcp_service.common.time_range_validation import (
@@ -129,7 +130,11 @@ class TestValidateTimeRangeSubDayLast:
             ("Last Hour", "DATEADD(DATETIME('now'), -1, HOUR) : DATETIME('now')"),
         ],
     )
+    @freeze_time("2024-01-02 12:00:00")
     def test_sub_day_last_normalizes(self, value: str, expected: str) -> None:
+        # The premise only holds once the sub-day offset has cleared today's
+        # midnight, so the clock is pinned to midday: within the first hour
+        # of the day "Last hour" resolves to a valid (yesterday, today) range.
         # Confirm the premise: the raw value really does blow up downstream.
         with pytest.raises(ValueError, match="From date cannot be larger"):
             get_since_until(time_range=value)

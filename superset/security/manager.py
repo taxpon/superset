@@ -3010,7 +3010,7 @@ class SupersetSecurityManager(  # pylint: disable=too-many-public-methods
             logger.warning(
                 "Dataset has no database will retry with database_id to set permission"
             )
-            database = self.session.query(Database).get(target.database_id)
+            database = self.session.get(Database, target.database_id)
             dataset_perm = self.get_dataset_perm(
                 target.id, target.table_name, database.database_name
             )
@@ -4875,12 +4875,12 @@ class SupersetSecurityManager(  # pylint: disable=too-many-public-methods
             # Re-query with the same narrow bypass so the editor relationship
             # is checked against the persisted row.
             resource_id = cast(Any, resource).id
-            orig_resource = (
-                self.session.query(resource.__class__)
-                .execution_options(
-                    **{SKIP_VISIBILITY_FILTER_CLASSES: {resource.__class__}}
-                )
-                .get(resource_id)
+            orig_resource = self.session.get(
+                resource.__class__,
+                resource_id,
+                execution_options={
+                    SKIP_VISIBILITY_FILTER_CLASSES: {resource.__class__}
+                },
             )
             if orig_resource is None:
                 raise SupersetSecurityException(

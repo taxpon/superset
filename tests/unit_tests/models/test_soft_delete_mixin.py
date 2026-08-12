@@ -336,7 +336,7 @@ def test_per_query_bypass_for_one_class_does_not_unhide_other(
 def test_get_without_bypass_filters_out_soft_deleted_row(
     app_context: None, session: Session
 ) -> None:
-    """Baseline: ``Query.get()`` without bypass does not find soft-deleted
+    """Baseline: ``Session.get()`` without bypass does not find soft-deleted
     rows. ``session.expunge_all()`` empties the identity map so ``.get()``
     is forced to issue SQL through the listener.
     """
@@ -349,7 +349,7 @@ def test_get_without_bypass_filters_out_soft_deleted_row(
     session.flush()
     session.expunge_all()
 
-    result = session.query(_SoftDeletable).get(obj_id)
+    result = session.get(_SoftDeletable, obj_id)
     assert result is None, (
         ".get() with no bypass and an empty identity map should be filtered "
         "by the listener"
@@ -360,7 +360,7 @@ def test_get_without_bypass_filters_out_soft_deleted_row(
 def test_per_query_bypass_via_get_finds_soft_deleted_row(
     app_context: None, session: Session
 ) -> None:
-    """Per-query class bypass propagates through ``Query.get()`` — the
+    """Per-query class bypass propagates through ``Session.get()`` — the
     path ``security_manager.raise_for_editorship`` relies on. Identity-map
     cleared via ``session.expunge_all()`` to force SQL through the
     listener.
@@ -374,10 +374,10 @@ def test_per_query_bypass_via_get_finds_soft_deleted_row(
     session.flush()
     session.expunge_all()
 
-    result = (
-        session.query(_SoftDeletable)
-        .execution_options(**{SKIP_VISIBILITY_FILTER_CLASSES: {_SoftDeletable}})
-        .get(obj_id)
+    result = session.get(
+        _SoftDeletable,
+        obj_id,
+        execution_options={SKIP_VISIBILITY_FILTER_CLASSES: {_SoftDeletable}},
     )
 
     assert result is not None, (
