@@ -23,6 +23,7 @@ from superset.commands.security.create import CreateRLSRuleCommand
 from superset.commands.security.delete import DeleteRLSRuleCommand
 from superset.commands.security.exceptions import RLSDatasourceForbiddenError
 from superset.commands.security.update import UpdateRLSRuleCommand
+from superset.connectors.sqla.models import SqlaTable
 from superset.utils.core import RowLevelSecurityFilterType
 
 
@@ -75,6 +76,66 @@ def test_create_rls_rule_allowed_when_datasource_access() -> None:
     # Access is checked for every referenced datasource.
     assert can_access.call_count == 2
     assert command._properties["tables"] == tables
+
+
+def test_create_rls_rule_narrows_dataset_lookup_to_requested_ids() -> None:
+    """The dataset lookup is an ``IN`` over ``SqlaTable.id``.
+
+    Asserted on the compiled clause rather than on the mock, so the expression
+    built from the declarative attribute is exercised for real.
+    """
+    tables = _mock_tables(1, 2)
+    query = MagicMock()
+    query.filter.return_value.all.return_value = tables
+
+    with (
+        patch(
+            "superset.commands.security.create.db.session.query",
+            return_value=query,
+        ) as session_query,
+        patch(
+            "superset.commands.security.utils.security_manager.can_access_datasource",
+            return_value=True,
+        ),
+    ):
+        CreateRLSRuleCommand({"tables": [1, 2], "subjects": []}).validate()
+
+    session_query.assert_called_once_with(SqlaTable)
+    clause = query.filter.call_args.args[0]
+    assert (
+        str(clause.compile(compile_kwargs={"literal_binds": True}))
+        == "tables.id IN (1, 2)"
+    )
+
+
+def test_update_rls_rule_narrows_dataset_lookup_to_requested_ids() -> None:
+    """The dataset lookup on update is an ``IN`` over ``SqlaTable.id``."""
+    tables = _mock_tables(3)
+    query = MagicMock()
+    query.filter.return_value.all.return_value = tables
+
+    with (
+        patch(
+            "superset.commands.security.update.db.session.query",
+            return_value=query,
+        ) as session_query,
+        patch(
+            "superset.commands.security.update.RLSDAO.find_by_id",
+            return_value=MagicMock(),
+        ),
+        patch(
+            "superset.commands.security.utils.security_manager.can_access_datasource",
+            return_value=True,
+        ),
+    ):
+        UpdateRLSRuleCommand(1, {"tables": [3], "subjects": []}).validate()
+
+    session_query.assert_called_once_with(SqlaTable)
+    clause = query.filter.call_args.args[0]
+    assert (
+        str(clause.compile(compile_kwargs={"literal_binds": True}))
+        == "tables.id IN (3)"
+    )
 
 
 def test_create_rls_rule_forbidden_if_any_datasource_denied() -> None:

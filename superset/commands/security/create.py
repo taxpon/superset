@@ -63,9 +63,7 @@ class CreateRLSRuleCommand(BaseCommand):
             self._properties["subjects"] = subjects
 
         tables = (
-            db.session.query(SqlaTable)
-            .filter(SqlaTable.id.in_(self._tables))  # type: ignore[attr-defined]
-            .all()
+            db.session.query(SqlaTable).filter(SqlaTable.id.in_(self._tables)).all()
         )
         if len(tables) != len(self._tables):
             raise DatasourceNotFoundValidationError()

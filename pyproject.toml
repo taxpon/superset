@@ -356,8 +356,6 @@ module = [
     "superset.daos.base",
     "superset.connectors.sqla.models",
     "superset.tags.filters",
-    "superset.commands.security.update",
-    "superset.commands.security.create",
     "superset.semantic_layers.api",
 ]
 warn_unused_ignores = false
